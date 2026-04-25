@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SecPDF - 安全文档预览</title>
+    <!-- 引入 PDF.js 核心库 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+    <style>
+        /* 基础重置与防选中 */
+        body, html {
+            margin: 0;
+            padding: 0;
+            background-color: #f2f2f2;
+            height: 100%;
+            /* 禁止文字选中 */
+            user-select: none;
+            -webkit-user-select: none;
+            -moz-user-select: none;
+            -ms-user-select: none;
+        }
+
+        /* 禁止拖拽 */
+        img, canvas {
+            -webkit-user-drag: none;
+            user-drag: none;
+        }
+
+        /* PDF 渲染容器 */
+        #pdf-container {
+            width: 100%;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px 0;
+            overflow-y: auto;
+            height: 100vh;
+            box-sizing: border-box;
+        }
+
+        /* 每一页的 Canvas 样式 */
+        .pdf-page-canvas {
+            margin-bottom: 20px;
+            box-shadow: 0 4px 8px rgba(0,0,0,0.1);
+            background-color: white;
+            max-width: 95%;
+            /* 禁止拖拽保存 */
+            pointer-events: none;
+        }
+
+        /* 水印层，必须使用 fixed 定位并盖在最上方 */
+        #watermark-layer {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: 99999;
+            /* 关键：让鼠标事件穿透，不影响用户滚动页面 */
+            pointer-events: none; 
+        }
+
+        /* 加载状态 */
+        #loading {
+            text-align: center;
+            padding: 40px;
+            font-size: 18px;
+            color: #666;
+        }
+
+        /* 错误状态 */
+        #error {
+            text-align: center;
+            padding: 40px;
+            font-size: 18px;
+            color: #d32f2f;
+            display: none;
+        }
+
+        /* 页码显示 */
+        #page-info {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            background: rgba(0,0,0,0.7);
+            color: white;
+            padding: 8px 16px;
+            border-radius: 20px;
+            font-size: 14px;
+            z-index: 100000;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- 存放 PDF 的容器 -->
+    <div id="pdf-container">
+        <div id="loading">🔒 正在安全加载文档，请稍候...</div>
+        <div id="error"></div>
+    </div>
+    
+    <!-- 防截图水印层 -->
+    <div id="watermark-layer"></div>
+    
+    <!-- 页码信息 -->
+    <div id="page-info"></div>
+
+    <script>
+        // 配置 PDF.js 的 worker 路径
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+        // ==================== 配置区域 ====================
+        // 当前用户信息 (在实际项目中从后端获取)
+        const userInfo = {
+            name: '张三',
+            employeeId: '10086',
+            department: '研发部'
+        };
+        
+        // 获取客户端IP (模拟，实际项目中从后端获取)
+        const clientIP = '192.168.1.' + Math.floor(Math.random() * 255);
+        
+        // PDF 文件 URL (实际项目中替换为带鉴权的接口)
+        // const pdfUrl = '/api/pdf/document-id';
+        const pdfUrl = 'sample.pdf';
+        
+        // 渲染清晰度 (1.0-2.0, 越高越清晰但越慢)
+        const renderScale = 1.5;
+        // ==================== 配置结束 ====================
+
+        // ==================== 1. 动态生成防截图水印 ====================
+        let watermarkBgUrl = '';  // 保存水印图片URL供后续使用
+
+        function generateWatermark(userInfo) {
+            const canvas = document.createElement('canvas');
+            // 设置水印块大小
+            canvas.width = 350;
+            canvas.height = 250;
+            const ctx = canvas.getContext('2d');
+            
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            // 倾斜文字 (-25度)
+            ctx.translate(canvas.width / 2, canvas.height / 2);
+            ctx.rotate(-25 * Math.PI / 180);
+            
+            // 设置字体样式（颜色调淡，不影响阅读）
+            ctx.font = 'bold 16px "Microsoft YaHei", "PingFang SC", sans-serif';
+            ctx.fillStyle = 'rgba(150, 150, 150, 0.25)';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'Middle';
+            
+            // 构建水印文本
+            const now = new Date();
+            const timestamp = now.toLocaleString('zh-CN');
+            const watermarkText = [
+                '内部机密文档',
+                `阅览者: ${userInfo.name} (${userInfo.employeeId})`,
+                `部门: ${userInfo.department}`,
+                `IP: ${clientIP}`,
+                `时间: ${timestamp}`
+            ];
+            
+            // 绘制多行文字
+            watermarkText.forEach((line, index) => {
+                ctx.fillText(line, 0, index * 28 - (watermarkText.length * 28 / 2) + 14);
+            });
+
+            // 将 Canvas 转为 Base64 图片
+            return canvas.toDataURL('image/png');
+        }
+
+        // 初始化水印
+        function initWatermark() {
+            const fullUserInfo = `内部机密文档\n阅览者: ${userInfo.name} (工号: ${userInfo.employeeId})\n部门: ${userInfo.department}\nIP: ${clientIP}\n${new Date().toLocaleString('zh-CN')}`;
+            watermarkBgUrl = generateWatermark(fullUserInfo);
+            const watermarkLayer = document.getElementById('watermark-layer');
+            watermarkLayer.style.backgroundImage = `url(${watermarkBgUrl})`;
+            watermarkLayer.style.backgroundRepeat = 'repeat';
+        }
+
+        // ==================== 2. MutationObserver 防水印被删 ====================
+        let watermarkObserver = null;
+        
+        function protectWatermark() {
+            const watermarkLayer = document.getElementById('watermark-layer');
+            
+            watermarkObserver = new MutationObserver((mutations) => {
+                mutations.forEach((mutation) => {
+                    // 1. 检查水印节点是否被删除
+                    if (mutation.removedNodes.length > 0) {
+                        for (let i = 0; i < mutation.removedNodes.length; i++) {
+                            if (mutation.removedNodes[i] === watermarkLayer) {
+                                // 重新挂载水印节点
+                                document.body.appendChild(watermarkLayer);
+                                console.warn('⚠️ 安全警告: 检测到尝试移除水印层，已自动恢复!');
+                            }
+                        }
+                    }
+                    
+                    // 2. 检查水印节点的样式是否被恶意修改
+                    if (mutation.target === watermarkLayer && mutation.type === 'attributes') {
+                        const attrName = mutation.attributeName;
+                        
+                        // 暂时断开监听，防止死循环
+                        watermarkObserver.disconnect();
+                        
+                        // 恢复关键样式
+                        watermarkLayer.style.display = 'block';
+                        watermarkLayer.style.opacity = '1';
+                        watermarkLayer.style.visibility = 'visible';
+                        watermarkLayer.style.zIndex = '99999';
+                        watermarkLayer.style.backgroundImage = `url(${watermarkBgUrl})`;
+                        watermarkLayer.style.backgroundRepeat = 'repeat';
+                        
+                        // 如果是 opacity 被修改，记录警告
+                        if (attrName === 'style') {
+                            console.warn('⚠️ 安全警告: 检测到尝试修改水印样式，已自动恢复!');
+                        }
+                        
+                        // 恢复监听
+                        watermarkObserver.observe(document.body, { 
+                            childList: true, 
+                            subtree: true, 
+                            attributes: true,
+                            attributeFilter: ['style', 'id']
+                        });
+                    }
+                });
+            });
+
+            // 监听 body 的子节点变化，以及水印本身的属性变化
+            watermarkObserver.observe(document.body, { 
+                childList: true, 
+                subtree: true, 
+                attributes: true,
+                attributeFilter: ['style', 'id']
+            });
+        }
+
+        // ==================== 3. 防右键与防快捷键下载 ====================
+        function setupSecurityHandlers() {
+            // 禁用右键菜单
+            document.addEventListener('contextmenu', function(e) {
+                e.preventDefault();
+                console.log('⚠️ 右键菜单已禁用');
+                return false;
+            });
+
+            // 禁用选择开始事件
+            document.addEventListener('selectstart', function(e) {
+                if (e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA') {
+                    e.preventDefault();
+                    return false;
+                }
+            });
+
+            // 禁用快捷键: Ctrl+P(打印), Ctrl+S(保存), Ctrl+C(复制), Ctrl+U(查看源码), F12
+            document.addEventListener('keydown', function(e) {
+                const isCtrl = e.ctrlKey || e.metaKey;
+                
+                // 打印
+                if (isCtrl && e.key.toLowerCase() === 'p') {
+                    e.preventDefault();
+                    alert('🔒 企业安全策略：禁止打印该文档！');
+                    return false;
+                }
+                
+                // 保存
+                if (isCtrl && e.key.toLowerCase() === 's') {
+                    e.preventDefault();
+                    alert('🔒 企业安全策略：禁止保存该文档！');
+                    return false;
+                }
+                
+                // 复制
+                if (isCtrl && e.key.toLowerCase() === 'c') {
+                    e.preventDefault();
+                    alert('🔒 企业安全策略：禁止复制该文档内容！');
+                    return false;
+                }
+                
+                // 另存为
+                if (isCtrl && e.key.toLowerCase() === 'a') {
+                    // 允许 Ctrl+A 全选，但阻止默认的"另存为"行为
+                }
+                
+                // 开发者工具
+                if (e.key === 'F12') {
+                    e.preventDefault();
+                    alert('🔒 企业安全策略：禁止打开开发者工具！');
+                    return false;
+                }
+                
+                // Ctrl+Shift+I / Ctrl+Option+I (Mac)
+                if (isCtrl && e.shiftKey && e.key.toLowerCase() === 'i') {
+                    e.preventDefault();
+                    return false;
+                }
+            });
+
+            // 禁用拖拽事件
+            document.addEventListener('dragstart', function(e) {
+                e.preventDefault();
+                return false;
+            });
+
+            // 禁用打印预览
+            window.onbeforeprint = function() {
+                alert('🔒 企业安全策略：禁止打印该文档！');
+                return false;
+            };
+        }
+
+        // ==================== 4. PDF.js 渲染逻辑 ====================
+        let pdfDoc = null;
+        let currentPage = 1;
+        let totalPages = 0;
+
+        async function renderPDF(url) {
+            const container = document.getElementById('pdf-container');
+            const loading = document.getElementById('loading');
+            const errorDiv = document.getElementById('error');
+            const pageInfo = document.getElementById('page-info');
+            
+            try {
+                // 加载 PDF 文档
+                const loadingTask = pdfjsLib.getDocument(url);
+                pdfDoc = await loadingTask.promise;
+                totalPages = pdfDoc.numPages;
+                
+                loading.style.display = 'none';
+                
+                // 更新页码显示
+                pageInfo.textContent = `共 ${totalPages} 页`;
+                
+                // 逐页渲染
+                await renderAllPages();
+                
+                // 监听滚动更新页码
+                container.addEventListener('scroll', updatePageNumber);
+                
+            } catch (error) {
+                console.error('PDF加载失败:', error);
+                loading.style.display = 'none';
+                errorDiv.textContent = '❌ 文档加载失败，请联系管理员或检查跨域设置。';
+                errorDiv.style.display = 'block';
+            }
+        }
+
+        async function renderAllPages() {
+            const container = document.getElementById('pdf-container');
+            container.innerHTML = ''; // 清空加载提示
+            
+            for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+                await renderPage(pageNum, container);
+            }
+        }
+
+        async function renderPage(pageNum, container) {
+            const page = await pdfDoc.getPage(pageNum);
+            const viewport = page.getViewport({ scale: renderScale });
+
+            // 创建 Canvas 元素
+            const canvas = document.createElement('canvas');
+            canvas.className = 'pdf-page-canvas';
+            canvas.dataset.pageNumber = pageNum;
+            const ctx = canvas.getContext('2d');
+            canvas.height = viewport.height;
+            canvas.width = viewport.width;
+
+            container.appendChild(canvas);
+
+            // 渲染参数
+            const renderContext = {
+                canvasContext: ctx,
+                viewport: viewport
+            };
+
+            // 异步渲染页面
+            await page.render(renderContext).promise;
+        }
+
+        function updatePageNumber() {
+            const container = document.getElementById('pdf-container');
+            const pageInfo = document.getElementById('page-info');
+            const canvases = container.querySelectorAll('.pdf-page-canvas');
+            
+            const scrollTop = container.scrollTop;
+            let currentPageNum = 1;
+            
+            for (let i = 0; i < canvases.length; i++) {
+                const canvas = canvases[i];
+                const rect = canvas.getBoundingClientRect();
+                const containerRect = container.getBoundingClientRect();
+                
+                if (rect.top <= containerRect.top + containerRect.height / 2) {
+                    currentPageNum = i + 1;
+                }
+            }
+            
+            pageInfo.textContent = `第 ${currentPageNum} 页 / 共 ${totalPages} 页`;
+        }
+
+        // ==================== 5. 防DevTools检测 ====================
+        function detectDevTools() {
+            let devToolsOpen = false;
+            const checkDevTools = () => {
+                const threshold = 160;
+                if (window.outerWidth - window.innerWidth > threshold || 
+                    window.outerHeight - window.innerHeight > threshold) {
+                    if (!devToolsOpen) {
+                        devToolsOpen = true;
+                        console.warn('⚠️ 安全警告: 检测到开发者工具已打开!');
+                        // 可以在这里添加更多限制，比如刷新页面
+                        // location.reload();
+                    }
+                } else {
+                    devToolsOpen = false;
+                }
+            };
+            
+            setInterval(checkDevTools, 500);
+        }
+
+        // ==================== 6. 启动 ====================
+        async function init() {
+            initWatermark();
+            setupSecurityHandlers();
+            protectWatermark();
+            detectDevTools();
+            
+            // 开始渲染PDF
+            await renderPDF(pdfUrl);
+            
+            console.log('🔒 SecPDF 安全文档预览已启动');
+            console.log('📋 当前用户:', userInfo);
+            console.log('🌐 客户端IP:', clientIP);
+        }
+
+        // 页面加载完成后初始化
+        window.addEventListener('DOMContentLoaded', init);
+        
+        // 防止页面卸载时PDF内容被缓存
+        window.addEventListener('beforeunload', function(e) {
+            e.preventDefault();
+            e.returnValue = '';
+        });
+
+    </script>
+</body>
+</html>
